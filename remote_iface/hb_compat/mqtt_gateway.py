@@ -32,6 +32,8 @@ class MQTTGateway:
     """Sync, in-tree-shaped facade over the core ``MQTTGateway``."""
 
     _instance: ClassVar[MQTTGateway | None] = None
+    _QOS_COMMAND: ClassVar[int] = 1
+    _QOS_PUBSUB: ClassVar[int] = 0
 
     def __init__(
         self,
@@ -59,6 +61,14 @@ class MQTTGateway:
     def gateway(self) -> CoreMQTTGateway:
         """The underlying core gateway (async API for new callers)."""
         return self._gateway
+
+    @property
+    def namespace(self) -> str:
+        """MQTT namespace without a trailing ``/`` or ``.`` (as in-tree)."""
+        ns: str = self._gateway._config.namespace  # noqa: SLF001
+        if ns and ns[-1] in ("/", "."):
+            ns = ns[:-1]
+        return ns
 
     @property
     def health(self) -> bool:

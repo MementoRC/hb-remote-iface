@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from remote_iface.hb_compat import ETopicPublisher, MQTTGateway
+from remote_iface.hb_compat import EMTopicPublisher, ETopicPublisher, MQTTGateway
 from remote_iface.protocols.app import HummingbotAppProtocol
 from remote_iface.protocols.config import GatewayConfig
 
@@ -84,27 +84,47 @@ async def test_explicit_core_gateway() -> None:
     await gw.gateway.stop()
 
 
-async def test_send_after_stop_does_not_raise() -> None:
+async def test_send_after_stop_raises() -> None:
     gw = _make_compat()
     await gw.gateway.start()
     pub = ETopicPublisher("performance", use_bot_prefix=True)
     await gw.gateway.stop()
-    pub({"c1": {}})
+    with pytest.raises(RuntimeError, match="not running"):
+        pub({"c1": {}})
     gw.gateway._node_context.create_publisher.return_value.publish.assert_not_called()
 
 
-def test_send_before_start_does_not_raise() -> None:
+def test_send_before_start_raises() -> None:
     gw = _make_compat()
-    ETopicPublisher("t", gateway=gw)({"a": 1})
+    with pytest.raises(RuntimeError, match="not running"):
+        ETopicPublisher("t", gateway=gw)({"a": 1})
     gw.gateway._node_context.create_publisher.assert_not_called()
 
 
-async def test_send_swallows_publisher_errors() -> None:
+async def test_send_propagates_publisher_errors() -> None:
     gw = _make_compat()
     await gw.gateway.start()
     gw.gateway._node_context.create_publisher.side_effect = RuntimeError("boom")
-    ETopicPublisher("t", gateway=gw)({"a": 1})  # must not raise
+    with pytest.raises(RuntimeError, match="boom"):
+        ETopicPublisher("t", gateway=gw)({"a": 1})
     await gw.gateway.stop()
+
+
+async def test_em_publisher_sends_and_raises_when_stopped() -> None:
+    gw = _make_compat()
+    em = EMTopicPublisher(True, gateway=gw)
+    with pytest.raises(RuntimeError, match="not running"):
+        em("a", {"x": 1})
+    await gw.gateway.start()
+    em("a", {"x": 1})
+    em.send("a", {"x": 2})
+    assert _published_topics(gw.gateway._node_context) == ["hb/test-bot/a"]
+    await gw.gateway.stop()
+
+
+def test_em_publisher_requires_gateway() -> None:
+    with pytest.raises(Exception, match="^MQTT Gateway not yet initialized$"):
+        EMTopicPublisher()
 
 
 async def test_publish_after_restart_uses_new_node_context(
