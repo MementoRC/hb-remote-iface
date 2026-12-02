@@ -41,9 +41,16 @@ class ETopicListener:
         )
 
     def _dispatch(self, msg: Any) -> None:
-        """Forward *msg* to the user callback, passing the resolved topic as the second arg."""
+        """Forward *msg* to the user callback with the topic it actually arrived on.
+
+        For wildcard subscriptions (``signals/#``) that is the concrete topic the broker
+        delivered (``signals/buy``), taken from the subscriber's ``last_topic``; it falls
+        back to the subscribed topic when the subscriber has not recorded one.
+        """
+        last_topic = getattr(self._sub, "last_topic", None)
+        topic = last_topic if isinstance(last_topic, str) else self._topic
         try:
-            self._callback(msg, self._topic)
+            self._callback(msg, topic)
         except Exception as exc:  # noqa: BLE001
             _logger.warning(
                 "ETopicListener(%r): callback raised: %s: %s",

@@ -14,13 +14,15 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from remote_iface.gateway.external_events import MQTTExternalEvents as CoreExternalEvents
 from remote_iface.gateway.log_handler import MQTTLogHandler
 from remote_iface.gateway.market_events import MQTTMarketEventForwarder
+from remote_iface.hb_compat.external_dispatch import ExternalEventDispatcher
 from remote_iface.hb_compat.factory import create_gateway
 from remote_iface.hb_compat.logging_compat import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from remote_iface.gateway.gateway import MQTTGateway as CoreMQTTGateway
     from remote_iface.protocols.config import BrokerConfig, GatewayConfig
@@ -44,6 +46,13 @@ class MQTTGateway:
     ) -> None:
         self._hb_app = hb_app
         self._gateway: CoreMQTTGateway = create_gateway(hb_app, config, broker_config)
+        # In-tree external events are bot-prefixed and have a named/global listener
+        # registry; swap the core ``external/+`` component for the compat dispatcher.
+        components = self._gateway._components  # noqa: SLF001
+        for index, component in enumerate(components):
+            if isinstance(component, CoreExternalEvents):
+                components[index] = ExternalEventDispatcher()
+                break
         self._start_task: asyncio.Future[None] | None = None
         self._stop_task: asyncio.Future[None] | None = None
         MQTTGateway._instance = self
@@ -133,6 +142,32 @@ class MQTTGateway:
             _logger.debug("patch_loggers ignored: log handler disabled")
             return
         handler.attach(logger_names)
+
+    def _external_events(self) -> ExternalEventDispatcher:
+        dispatcher = self._gateway.get_component(ExternalEventDispatcher)
+        if dispatcher is None:
+            raise RuntimeError("MQTT external events are disabled (enable_external_events=False)")
+        return dispatcher
+
+    def add_external_event_listener(
+        self, event_name: str, callback: Callable[[Any, str], None]
+    ) -> None:
+        """Call *callback(message, event_name)* for *event_name* (``"*"`` = every event)."""
+        dispatcher = self._external_events()
+        if event_name == "*":
+            dispatcher.add_global_listener(callback)
+        else:
+            dispatcher.add_listener(event_name, callback)
+
+    def remove_external_event_listener(
+        self, event_name: str, callback: Callable[[Any, str], None]
+    ) -> None:
+        """Remove a listener registered with :meth:`add_external_event_listener`."""
+        dispatcher = self._external_events()
+        if event_name == "*":
+            dispatcher.remove_global_listener(callback)
+        else:
+            dispatcher.remove_listener(event_name, callback)
 
     def start_market_events_fw(self) -> None:
         """Start forwarding market events; call after the strategy loads and starts.

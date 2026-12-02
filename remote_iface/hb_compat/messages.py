@@ -219,6 +219,14 @@ def to_compat(message: Any) -> BaseModel:
     return target(**values)  # type: ignore[no-any-return]
 
 
+def compat_type_for(internal_type: type) -> type:
+    """Return the compat pydantic model class matching an internal dataclass type."""
+    try:
+        return _TO_COMPAT[internal_type]
+    except KeyError:
+        raise TypeError(f"No compat counterpart for {internal_type.__name__!r}") from None
+
+
 __all__ = [
     "MQTT_STATUS_CODE",
     "BalanceLimitCommandMessage",
@@ -236,6 +244,7 @@ __all__ = [
     "StatusCommandMessage",
     "StatusUpdateMessage",
     "StopCommandMessage",
+    "compat_type_for",
     "to_compat",
     "to_internal",
 ]

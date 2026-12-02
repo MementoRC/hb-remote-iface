@@ -37,13 +37,20 @@ class Publisher(Endpoint):
     def _do_stop(self) -> None:
         pass
 
-    def publish(self, message: object) -> None:
-        """Publish a message. Drops silently (with counter increment) if not started."""
+    def publish(self, message: object, *, raise_on_error: bool = False) -> None:
+        """Publish a message. Drops silently (with counter increment) if not started.
+
+        With ``raise_on_error=True`` (opt-in fail-fast, used by the hb_compat publishers)
+        the failure is still counted and logged, but serialization/enqueue errors and a
+        stopped publisher are raised to the caller instead of being swallowed.
+        """
         if not self._started:
             self._logger.debug(
                 "publish() called on stopped Publisher(topic=%r) — dropping", self.topic
             )
             self.publish_failure_count += 1
+            if raise_on_error:
+                raise RuntimeError(f"Publisher(topic={self.topic!r}) is not started")
             return
         try:
             from remote_iface._commlib.serialization import serialize
@@ -61,3 +68,5 @@ class Publisher(Endpoint):
                 type(exc).__name__,
                 exc,
             )
+            if raise_on_error:
+                raise

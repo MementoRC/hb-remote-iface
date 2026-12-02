@@ -66,7 +66,7 @@ class ETopicPublisher:
         """Publish *msg*; raises if the gateway is not running, publish errors propagate."""
         if not self._core.is_running():
             raise RuntimeError(f"MQTT Gateway not running: cannot publish to {self._topic!r}")
-        self._publisher().send(msg)
+        self._publisher().send(msg, raise_on_error=True)
 
     def __call__(self, msg: dict[str, Any]) -> None:
         self.send(msg)

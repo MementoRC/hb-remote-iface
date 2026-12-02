@@ -8,6 +8,7 @@ Topic prefixing is delegated to gateway.topic_for() which implements the same
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -39,16 +40,25 @@ class ETopicPublisher:
             msg_type=dict,
         )
 
-    def send(self, msg: dict[str, Any]) -> None:
+    def send(self, msg: dict[str, Any], *, raise_on_error: bool = False) -> None:
         """Publish *msg* to the fixed topic.
 
         Thread-safe: calls from off-thread are dispatched back to the main thread
-        via call_soon_threadsafe, mirroring the upstream threading guard.
+        via call_soon_threadsafe, mirroring the upstream threading guard (errors are
+        then raised on the loop, not to the caller).
+
+        By default serialization/enqueue failures are logged and counted, not raised;
+        ``raise_on_error=True`` propagates them (opt-in, used by hb_compat).
         """
         if threading.current_thread() != threading.main_thread():  # pragma: no cover
-            asyncio.get_event_loop().call_soon_threadsafe(self.send, msg)
+            asyncio.get_event_loop().call_soon_threadsafe(
+                functools.partial(self.send, msg, raise_on_error=raise_on_error)
+            )
             return
-        self._pub.publish(msg)
+        if raise_on_error:
+            self._pub.publish(msg, raise_on_error=True)
+        else:
+            self._pub.publish(msg)
 
     def __call__(self, msg: dict[str, Any]) -> None:
         self.send(msg)

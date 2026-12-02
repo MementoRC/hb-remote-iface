@@ -10,6 +10,7 @@ import pytest
 import remote_iface.hb_compat as hb
 from remote_iface.gateway import commands as core_commands
 from remote_iface.hb_compat import MQTTGateway
+from remote_iface.hb_compat.messages import ExternalEventMessage
 from remote_iface.protocols.app import HummingbotAppProtocol
 from remote_iface.protocols.config import GatewayConfig
 
@@ -108,16 +109,24 @@ async def test_event_factories() -> None:
     gw = _gateway()
     await gw.gateway.start()
     nc = gw.gateway._node_context
+    # The shared dispatcher owns the single bot-prefixed external-event subscription.
+    topics = [c.kwargs["topic"] for c in nc.create_subscriber.call_args_list]
+    assert topics == ["hb/bot1/external/event/#"]
+    deliver = nc.create_subscriber.call_args.kwargs["on_message"]
+    nc.create_subscriber.return_value.last_topic = "hb/bot1/external/event/ev"
+
     queue = hb.ExternalEventFactory.create_queue("ev", 7)
     assert queue.maxlen == 7
-    assert nc.create_subscriber.call_args.kwargs["topic"] == "external/ev"
     cb = MagicMock()
     hb.ExternalEventFactory.create_async("ev", cb)
-    handler = nc.subscribe_event.call_args.args[1]
-    handler({"x": 1})
-    cb.assert_called_once_with({"x": 1}, "ev")
+    assert nc.create_subscriber.call_count == 1  # no extra raw subscriptions
+    msg = ExternalEventMessage(data={"x": 1})
+    deliver(msg)
+    cb.assert_called_once_with(msg, "ev")
+    assert list(queue) == [("ev", msg)]
     hb.ExternalEventFactory.remove_listener("ev", cb)
-    nc.unsubscribe_event.assert_called_once_with("external.ev", handler)
+    deliver(msg)
+    cb.assert_called_once()
     await gw.gateway.stop()
 
 
