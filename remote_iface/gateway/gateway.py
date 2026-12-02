@@ -16,6 +16,8 @@ from remote_iface.hb_compat.logging_compat import get_logger
 from remote_iface.protocols.app import HummingbotAppProtocol
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from remote_iface._commlib.wrappers.endpoint import Endpoint
     from remote_iface.protocols.config import BrokerConfig, GatewayConfig
 
@@ -76,6 +78,7 @@ class MQTTGateway:
         self._node_context: NodeContext = _make_node_context(broker_config, config.namespace)
         self._components: list[Component] = []
         self._endpoints: list[Endpoint] = []
+        self._restart_hooks: list[Callable[[], None]] = []
         self._running: bool = False
         self._health_task: asyncio.Task[None] | None = None
         self._consecutive_failures: int = 0
@@ -92,6 +95,24 @@ class MQTTGateway:
                 "before the gateway is started."
             )
         self._components.append(component)
+
+    def adopt_component(self, component: Component) -> None:
+        """Take ownership of a component that was already started (idempotent).
+
+        Unlike ``add_component`` this is allowed while running: ``stop()`` then tears the
+        component down, and a later ``start()``/``restart()`` starts it again.
+        """
+        if not any(component is existing for existing in self._components):
+            self._components.append(component)
+
+    def add_restart_hook(self, hook: Callable[[], None]) -> None:
+        """Call *hook* after ``restart()`` has replaced the NodeContext, before start."""
+        self._restart_hooks.append(hook)
+
+    def remove_restart_hook(self, hook: Callable[[], None]) -> None:
+        """Remove a hook registered with ``add_restart_hook`` (no-op if absent)."""
+        with contextlib.suppress(ValueError):
+            self._restart_hooks.remove(hook)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -171,6 +192,11 @@ class MQTTGateway:
         await self.stop()
         self._endpoints.clear()
         self._node_context = _make_node_context(self._broker_config, self._config.namespace)
+        for hook in list(self._restart_hooks):
+            try:
+                hook()
+            except Exception as exc:  # noqa: BLE001
+                _logger.error("Restart hook raised: %s: %s — continuing", type(exc).__name__, exc)
         await self.start()
 
     # ------------------------------------------------------------------

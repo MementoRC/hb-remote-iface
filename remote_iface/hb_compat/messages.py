@@ -205,18 +205,52 @@ def to_internal(message: BaseModel) -> Any:
         target = _TO_INTERNAL[type(message)]
     except KeyError:
         raise TypeError(f"No internal counterpart for {type(message).__name__!r}") from None
-    names = {f.name for f in dataclasses.fields(target)}
-    return target(**{k: v for k, v in message.model_dump().items() if k in names})
+    # Copy field values as-is (no model_dump()): nested models inside ``Any`` fields must
+    # survive the conversion untouched; serialization happens at the wire boundary.
+    return target(**{f.name: getattr(message, f.name) for f in dataclasses.fields(target)})
 
 
 def to_compat(message: Any) -> BaseModel:
-    """Convert an internal dataclass message into the matching compat pydantic model."""
+    """Convert an internal dataclass message into the matching compat pydantic model.
+
+    ``ConfigCommandMessage.Response.changes`` is ``list[tuple[str, Any]]`` on both sides
+    (the core handler only produces ``(key, value)`` pairs); JSON pair lists given by
+    other producers are accepted and normalized to tuples, which serialize identically.
+    Entries that are not pairs raise ``pydantic.ValidationError``.
+    """
     try:
         target = _TO_COMPAT[type(message)]
     except KeyError:
         raise TypeError(f"No compat counterpart for {type(message).__name__!r}") from None
     values = {f.name: getattr(message, f.name) for f in dataclasses.fields(message)}
     return target(**values)  # type: ignore[no-any-return]
+
+
+def _field_default(field: dataclasses.Field[Any]) -> Any:
+    if field.default is not dataclasses.MISSING:
+        return field.default
+    if field.default_factory is not dataclasses.MISSING:
+        return field.default_factory()
+    return None
+
+
+def normalize_request(request: BaseModel) -> BaseModel:
+    """Replace ``None`` in nullable compat request fields with the internal default.
+
+    Upstream's request models are nullable, but the core handlers use the values
+    directly (``len(req.params)``, ``precision`` as ``int``). Fields whose internal
+    default is itself ``None`` (e.g. ``log_level``) stay ``None``.
+    """
+    target = _TO_INTERNAL.get(type(request))
+    if target is None:
+        return request
+    updates: dict[str, Any] = {}
+    for field in dataclasses.fields(target):
+        if getattr(request, field.name, None) is None:
+            default = _field_default(field)
+            if default is not None:
+                updates[field.name] = default
+    return request.model_copy(update=updates) if updates else request
 
 
 def compat_type_for(internal_type: type) -> type:
@@ -245,6 +279,7 @@ __all__ = [
     "StatusUpdateMessage",
     "StopCommandMessage",
     "compat_type_for",
+    "normalize_request",
     "to_compat",
     "to_internal",
 ]

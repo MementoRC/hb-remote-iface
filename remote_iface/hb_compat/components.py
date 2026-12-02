@@ -23,6 +23,7 @@ No ``hummingbot.*`` symbols are imported here.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from remote_iface.gateway.commands import MQTTCommands as _CoreCommands
@@ -32,10 +33,13 @@ from remote_iface.gateway.notifier import MQTTNotifier as _CoreNotifier
 from remote_iface.gateway.status import MQTTStatusUpdates as _CoreStatus
 from remote_iface.hb_compat.external import TopicSpecs
 from remote_iface.hb_compat.external_dispatch import ExternalEventDispatcher as _Dispatcher
-from remote_iface.hb_compat.messages import compat_type_for
+from remote_iface.hb_compat.messages import compat_type_for, normalize_request
 from remote_iface.hb_compat.mqtt_gateway import MQTTGateway as CompatMQTTGateway
+from remote_iface.hb_compat.mqtt_gateway import normalize_namespace
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from remote_iface.gateway.gateway import MQTTGateway as CoreMQTTGateway
 
 
@@ -59,12 +63,14 @@ class _Bound:
     def _start_if_running(self) -> None:
         """Make the instance usable immediately when the gateway is already running."""
         if self._start_on_construct and self._core_gateway.is_running():
+            # The gateway owns it from now on, so its stop()/restart() tears it down.
+            self._core_gateway.adopt_component(self)
             self.start()
 
     def _topic_prefix(self, gateway: CoreMQTTGateway) -> str:
         """Upstream ``TopicSpecs.PREFIX``: ``{namespace}/{instance_id}``."""
         return TopicSpecs.PREFIX.format(
-            namespace=gateway._config.namespace,  # noqa: SLF001
+            namespace=normalize_namespace(gateway._config.namespace),  # noqa: SLF001
             instance_id=gateway.app.instance_id,
         )
 
@@ -88,6 +94,15 @@ class MQTTCommands(_Bound, _CoreCommands):
 
     def _request_type(self, internal_type: type) -> type:
         return compat_type_for(internal_type)
+
+    def _wrap_handler(self, handler: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        """Fill nullable compat request fields before the core handler runs."""
+
+        @functools.wraps(handler)
+        def _normalized(request: Any) -> Any:
+            return handler(normalize_request(request))
+
+        return _normalized
 
 
 class MQTTMarketEventForwarder(_Bound, _CoreForwarder):

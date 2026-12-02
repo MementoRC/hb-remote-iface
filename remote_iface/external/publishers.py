@@ -60,6 +60,15 @@ class ETopicPublisher:
         else:
             self._pub.publish(msg)
 
+    def send_threadsafe(self, msg: dict[str, Any], *, raise_on_error: bool = False) -> None:
+        """Enqueue *msg* on the owning NodeContext from any thread, on the calling thread.
+
+        Unlike ``send`` this never looks up the caller's event loop: the NodeContext
+        hands the message to its own loop thread-safely, so serialization/enqueue
+        failures (and a stopped context) surface synchronously to the caller.
+        """
+        self._pub.publish(msg, raise_on_error=raise_on_error)
+
     def __call__(self, msg: dict[str, Any]) -> None:
         self.send(msg)
 

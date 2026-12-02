@@ -14,20 +14,31 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from remote_iface.gateway.commands import MQTTCommands as CoreCommands
 from remote_iface.gateway.external_events import MQTTExternalEvents as CoreExternalEvents
 from remote_iface.gateway.log_handler import MQTTLogHandler
 from remote_iface.gateway.market_events import MQTTMarketEventForwarder
+from remote_iface.gateway.notifier import MQTTNotifier as CoreNotifier
+from remote_iface.gateway.status import MQTTStatusUpdates as CoreStatusUpdates
 from remote_iface.hb_compat.external_dispatch import ExternalEventDispatcher
 from remote_iface.hb_compat.factory import create_gateway
 from remote_iface.hb_compat.logging_compat import get_logger
+from remote_iface.protocols.config import GatewayConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from remote_iface.gateway.gateway import MQTTGateway as CoreMQTTGateway
-    from remote_iface.protocols.config import BrokerConfig, GatewayConfig
+    from remote_iface.protocols.config import BrokerConfig
 
 _logger = get_logger(__name__)
+
+
+def normalize_namespace(namespace: str) -> str:
+    """Strip one trailing ``/`` or ``.`` (as in-tree), so topics never contain ``//``."""
+    if namespace and namespace[-1] in ("/", "."):
+        return namespace[:-1]
+    return namespace
 
 
 class MQTTGateway:
@@ -45,17 +56,39 @@ class MQTTGateway:
         broker_config: BrokerConfig | None = None,
     ) -> None:
         self._hb_app = hb_app
-        self._gateway: CoreMQTTGateway = create_gateway(hb_app, config, broker_config)
-        # In-tree external events are bot-prefixed and have a named/global listener
-        # registry; swap the core ``external/+`` component for the compat dispatcher.
-        components = self._gateway._components  # noqa: SLF001
-        for index, component in enumerate(components):
-            if isinstance(component, CoreExternalEvents):
-                components[index] = ExternalEventDispatcher()
-                break
+        resolved = config or GatewayConfig()
+        namespace = normalize_namespace(resolved.namespace)
+        if namespace != resolved.namespace:
+            resolved = resolved.model_copy(update={"namespace": namespace})
+        self._gateway: CoreMQTTGateway = create_gateway(hb_app, resolved, broker_config)
+        self._use_compat_components()
         self._start_task: asyncio.Future[None] | None = None
         self._stop_task: asyncio.Future[None] | None = None
         MQTTGateway._instance = self
+
+    def _use_compat_components(self) -> None:
+        """Swap each core component for its in-tree-shaped compat counterpart.
+
+        The compat components publish/subscribe on the bot-prefixed upstream topics
+        (``{namespace}/{instance_id}/...``), decode requests into the upstream models and
+        keep the external-event listener registry. Registration order and the
+        ``enable_*`` toggles chosen by ``create_gateway`` are preserved.
+        """
+        from remote_iface.hb_compat import components as compat  # noqa: PLC0415 - import cycle
+
+        replacements: dict[type, type] = {
+            CoreCommands: compat.MQTTCommands,
+            CoreNotifier: compat.MQTTNotifier,
+            CoreStatusUpdates: compat.MQTTStatusUpdates,
+            MQTTMarketEventForwarder: compat.MQTTMarketEventForwarder,
+            CoreExternalEvents: compat.MQTTExternalEvents,
+            MQTTLogHandler: compat.MQTTLogHandler,
+        }
+        components = self._gateway._components  # noqa: SLF001
+        for index, component in enumerate(components):
+            replacement = replacements.get(type(component))
+            if replacement is not None:
+                components[index] = replacement(self._hb_app, self._gateway)
 
     @classmethod
     def main(cls) -> MQTTGateway | None:
@@ -74,10 +107,7 @@ class MQTTGateway:
     @property
     def namespace(self) -> str:
         """MQTT namespace without a trailing ``/`` or ``.`` (as in-tree)."""
-        ns: str = self._gateway._config.namespace  # noqa: SLF001
-        if ns and ns[-1] in ("/", "."):
-            ns = ns[:-1]
-        return ns
+        return normalize_namespace(self._gateway._config.namespace)  # noqa: SLF001
 
     @property
     def health(self) -> bool:
@@ -130,18 +160,23 @@ class MQTTGateway:
         else:
             loop.run_until_complete(self._stop_after(pending_start))
 
-    def patch_loggers(self, logger_names: Iterable[str] = ()) -> None:
+    def patch_loggers(self, logger_names: Iterable[str] = (), *, root: bool = False) -> None:
         """Attach the MQTT log handler to the named loggers (idempotent).
 
         In-tree reads the names from hummingbot's logging config
-        (``log_conf["loggers"][name]["mqtt"]``); this package cannot import hummingbot,
-        so the host shim passes those names in. No-op if the log handler is disabled.
+        (``log_conf["loggers"][name]["mqtt"]``) and attaches to the root logger only when
+        ``log_conf["root"]["mqtt"]`` is truthy; this package cannot import hummingbot,
+        so the host shim passes the names and that flag (*root*) in. The root logger is
+        never patched unless *root* is true. No-op if the log handler is disabled.
         """
         handler = self._gateway.get_component(MQTTLogHandler)
         if handler is None:
             _logger.debug("patch_loggers ignored: log handler disabled")
             return
-        handler.attach(logger_names)
+        names = list(logger_names)
+        if root:
+            names.insert(0, "")  # "" is the root logger's name
+        handler.attach(names)
 
     def _external_events(self) -> ExternalEventDispatcher:
         dispatcher = self._gateway.get_component(ExternalEventDispatcher)

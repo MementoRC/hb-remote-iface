@@ -90,7 +90,9 @@ class MQTTCommands:
 
         for rpc_name, internal_type, handler in specs:
             svc = nc.create_rpc(
-                rpc_name=rpc_name, msg_type=self._request_type(internal_type), on_request=handler
+                rpc_name=rpc_name,
+                msg_type=self._request_type(internal_type),
+                on_request=self._wrap_handler(handler),
             )
             self._services.append(svc)
             gateway._endpoints.append(svc)  # noqa: SLF001
@@ -102,6 +104,10 @@ class MQTTCommands:
     def _request_type(self, internal_type: type) -> type:
         """Request type the RPC decodes into (hook: hb_compat decodes into pydantic models)."""
         return internal_type
+
+    def _wrap_handler(self, handler: Any) -> Any:
+        """Handler registered with the RPC service (hook: hb_compat normalizes requests)."""
+        return handler
 
     def stop(self, gateway: MQTTGateway) -> None:
         """Stop each owned RPC service and remove from gateway._endpoints."""

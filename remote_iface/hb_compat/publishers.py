@@ -21,6 +21,7 @@ No ``hummingbot.*`` symbols are imported here.
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 
 from remote_iface.external.publishers import ETopicPublisher as _CoreETopicPublisher
@@ -51,22 +52,29 @@ class ETopicPublisher:
         self._use_bot_prefix = bool(use_bot_prefix)
         self._pub: _CoreETopicPublisher | None = None
         self._pub_context: NodeContext | None = None
+        self._lock = threading.Lock()
 
     def _publisher(self) -> _CoreETopicPublisher:
         """Return a core publisher bound to the gateway's current NodeContext."""
-        context = self._core._node_context  # noqa: SLF001
-        if self._pub is None or self._pub_context is not context:
-            self._pub = _CoreETopicPublisher(
-                self._core, self._topic, use_bot_prefix=self._use_bot_prefix
-            )
-            self._pub_context = context
-        return self._pub
+        with self._lock:
+            context = self._core._node_context  # noqa: SLF001
+            if self._pub is None or self._pub_context is not context:
+                self._pub = _CoreETopicPublisher(
+                    self._core, self._topic, use_bot_prefix=self._use_bot_prefix
+                )
+                self._pub_context = context
+            return self._pub
 
     def send(self, msg: dict[str, Any]) -> None:
-        """Publish *msg*; raises if the gateway is not running, publish errors propagate."""
+        """Publish *msg*; raises if the gateway is not running, publish errors propagate.
+
+        Callable from any thread: the message is handed to the NodeContext's own loop
+        thread-safely and failures (including a context that is shutting down) raise
+        here, on the calling thread.
+        """
         if not self._core.is_running():
             raise RuntimeError(f"MQTT Gateway not running: cannot publish to {self._topic!r}")
-        self._publisher().send(msg, raise_on_error=True)
+        self._publisher().send_threadsafe(msg, raise_on_error=True)
 
     def __call__(self, msg: dict[str, Any]) -> None:
         self.send(msg)
@@ -91,13 +99,15 @@ class EMTopicPublisher:
         self._gateway = resolved
         self._use_bot_prefix = bool(use_bot_prefix)
         self._publishers: dict[str, ETopicPublisher] = {}
+        self._lock = threading.Lock()
 
     def send(self, topic: str, msg: dict[str, Any]) -> None:
         """Publish *msg* to *topic* (bot-prefixed when ``use_bot_prefix``)."""
-        pub = self._publishers.get(topic)
-        if pub is None:
-            pub = ETopicPublisher(topic, self._use_bot_prefix, gateway=self._gateway)
-            self._publishers[topic] = pub
+        with self._lock:
+            pub = self._publishers.get(topic)
+            if pub is None:
+                pub = ETopicPublisher(topic, self._use_bot_prefix, gateway=self._gateway)
+                self._publishers[topic] = pub
         pub.send(msg)
 
     def __call__(self, topic: str, msg: dict[str, Any]) -> None:
