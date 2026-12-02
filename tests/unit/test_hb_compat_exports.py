@@ -38,10 +38,37 @@ UPSTREAM_MQTT_NAMES = [
 ]
 
 
-@pytest.mark.parametrize("name", UPSTREAM_MQTT_NAMES)
+UPSTREAM_MESSAGE_NAMES = [
+    "MQTT_STATUS_CODE",
+    "PubSubMessage",
+    "RPCMessage",
+    "NotifyMessage",
+    "StatusUpdateMessage",
+    "InternalEventMessage",
+    "LogMessage",
+    "ExternalEventMessage",
+    "StartCommandMessage",
+    "StopCommandMessage",
+    "ConfigCommandMessage",
+    "ImportCommandMessage",
+    "StatusCommandMessage",
+    "HistoryCommandMessage",
+    "BalanceLimitCommandMessage",
+    "BalancePaperCommandMessage",
+]
+
+
+@pytest.mark.parametrize("name", UPSTREAM_MQTT_NAMES + UPSTREAM_MESSAGE_NAMES)
 def test_upstream_name_exported(name: str) -> None:
     assert hasattr(hb, name)
     assert name in hb.__all__
+
+
+@pytest.mark.parametrize("name", UPSTREAM_MESSAGE_NAMES)
+def test_message_names_are_the_messages_module_objects(name: str) -> None:
+    from remote_iface.hb_compat import messages
+
+    assert getattr(hb, name) is getattr(messages, name)
 
 
 def _app() -> MagicMock:

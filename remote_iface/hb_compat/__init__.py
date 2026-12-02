@@ -41,12 +41,34 @@ from remote_iface.hb_compat.external import (
 )
 from remote_iface.hb_compat.factory import create_gateway
 from remote_iface.hb_compat.logging_compat import NETWORK, HummingbotLogger, get_logger
+from remote_iface.hb_compat.messages import (
+    MQTT_STATUS_CODE,
+    BalanceLimitCommandMessage,
+    BalancePaperCommandMessage,
+    ConfigCommandMessage,
+    ExternalEventMessage,
+    HistoryCommandMessage,
+    ImportCommandMessage,
+    InternalEventMessage,
+    LogMessage,
+    NotifyMessage,
+    PubSubMessage,
+    RPCMessage,
+    StartCommandMessage,
+    StatusCommandMessage,
+    StatusUpdateMessage,
+    StopCommandMessage,
+)
 from remote_iface.hb_compat.mqtt_gateway import MQTTGateway
 from remote_iface.hb_compat.publishers import EMTopicPublisher, ETopicPublisher
 
 __all__ = [
+    "MQTT_STATUS_CODE",
     "NETWORK",
+    "BalanceLimitCommandMessage",
+    "BalancePaperCommandMessage",
     "CommandTopicSpecs",
+    "ConfigCommandMessage",
     "EEventListenerFactory",
     "EEventQueueFactory",
     "EMTopicPublisher",
@@ -56,9 +78,14 @@ __all__ = [
     "ETopicQueueFactory",
     "EventBusAdapter",
     "ExternalEventFactory",
+    "ExternalEventMessage",
     "ExternalTopicFactory",
+    "HistoryCommandMessage",
     "HummingbotAppAdapter",
     "HummingbotLogger",
+    "ImportCommandMessage",
+    "InternalEventMessage",
+    "LogMessage",
     "MQTTCommands",
     "MQTTExternalEvents",
     "MQTTGateway",
@@ -66,6 +93,13 @@ __all__ = [
     "MQTTMarketEventForwarder",
     "MQTTNotifier",
     "MQTTStatusUpdates",
+    "NotifyMessage",
+    "PubSubMessage",
+    "RPCMessage",
+    "StartCommandMessage",
+    "StatusCommandMessage",
+    "StatusUpdateMessage",
+    "StopCommandMessage",
     "TopicSpecs",
     "create_gateway",
     "get_logger",
