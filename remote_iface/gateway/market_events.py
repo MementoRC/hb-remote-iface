@@ -40,6 +40,12 @@ class MQTTMarketEventForwarder:
     # Component protocol
     # ------------------------------------------------------------------
 
+    _topic_suffix: str = _TOPIC_EVENTS
+
+    def _topic_prefix(self, gateway: MQTTGateway) -> str:
+        """Topic prefix (hook: the hb_compat layer adds the instance id)."""
+        return gateway._config.namespace  # noqa: SLF001
+
     def start(self, gateway: MQTTGateway) -> None:
         """Create Publisher and register strategy-loaded callback if enable_events is set.
 
@@ -49,9 +55,9 @@ class MQTTMarketEventForwarder:
         if not gateway._config.enable_events:  # noqa: SLF001
             return
         nc = gateway._node_context  # noqa: SLF001
-        prefix = gateway._config.namespace  # noqa: SLF001
+        prefix = self._topic_prefix(gateway)
         self._publisher = nc.create_publisher(
-            topic=f"{prefix}{_TOPIC_EVENTS}", msg_type=InternalEventMessage
+            topic=f"{prefix}{self._topic_suffix}", msg_type=InternalEventMessage
         )
         gateway._endpoints.append(self._publisher)  # noqa: SLF001
         app: HummingbotAppProtocol = gateway._app  # noqa: SLF001

@@ -50,6 +50,7 @@ class Subscriber(Endpoint):
             f"Subscriber for '{self.topic}' has no bound NodeContext — call _bind() first"
         )
         self._nc._sub_callbacks.setdefault(self.topic, []).append(self._edge_callback)  # noqa: SLF001
+        self._nc._subscribe_live(self.topic)  # noqa: SLF001
 
     def _do_stop(self) -> None:
         if self._nc is not None and self._edge_callback is not None:

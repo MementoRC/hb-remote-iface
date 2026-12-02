@@ -40,10 +40,18 @@ class MQTTLogHandler(logging.Handler):
         if not gateway._config.enable_log_handler:  # noqa: SLF001
             return
         nc = gateway._node_context  # noqa: SLF001
-        prefix = gateway._config.namespace  # noqa: SLF001
+        prefix = self._topic_prefix(gateway)
         self._publisher = nc.create_publisher(topic=f"{prefix}{_TOPIC_LOG}", msg_type=LogMessage)
         gateway._endpoints.append(self._publisher)  # noqa: SLF001
-        logging.getLogger().addHandler(self)
+        if self._attach_root:
+            logging.getLogger().addHandler(self)
+
+    #: Attach to the root logger on start() (hook: hb_compat attaches via ``attach()`` only).
+    _attach_root: bool = True
+
+    def _topic_prefix(self, gateway: MQTTGateway) -> str:
+        """Topic prefix (hook: the hb_compat layer adds the instance id)."""
+        return gateway._config.namespace  # noqa: SLF001
 
     def stop(self, gateway: MQTTGateway) -> None:
         """Remove from root and all attached loggers, and stop Publisher."""

@@ -67,7 +67,7 @@ class MQTTCommands:
         """Create 8 RPC services on gateway._node_context and register their endpoints."""
         self._timeout = gateway._config.command_timeout  # noqa: SLF001
         nc = gateway._node_context  # noqa: SLF001
-        prefix = gateway._config.namespace  # noqa: SLF001
+        prefix = self._topic_prefix(gateway)
 
         specs: list[tuple[str, type, Any]] = [
             (f"{prefix}{_CMD_START}", StartCommandMessage.Request, self._handle_start),
@@ -88,10 +88,26 @@ class MQTTCommands:
             ),
         ]
 
-        for rpc_name, msg_type, handler in specs:
-            svc = nc.create_rpc(rpc_name=rpc_name, msg_type=msg_type, on_request=handler)
+        for rpc_name, internal_type, handler in specs:
+            svc = nc.create_rpc(
+                rpc_name=rpc_name,
+                msg_type=self._request_type(internal_type),
+                on_request=self._wrap_handler(handler),
+            )
             self._services.append(svc)
             gateway._endpoints.append(svc)  # noqa: SLF001
+
+    def _topic_prefix(self, gateway: MQTTGateway) -> str:
+        """Topic prefix for the RPC names (hook: the hb_compat layer adds the instance id)."""
+        return gateway._config.namespace  # noqa: SLF001
+
+    def _request_type(self, internal_type: type) -> type:
+        """Request type the RPC decodes into (hook: hb_compat decodes into pydantic models)."""
+        return internal_type
+
+    def _wrap_handler(self, handler: Any) -> Any:
+        """Handler registered with the RPC service (hook: hb_compat normalizes requests)."""
+        return handler
 
     def stop(self, gateway: MQTTGateway) -> None:
         """Stop each owned RPC service and remove from gateway._endpoints."""
