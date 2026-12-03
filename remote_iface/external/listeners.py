@@ -33,17 +33,36 @@ class ETopicListener:
         callback: Callable[[Any, str], None],
         use_bot_prefix: bool = True,
     ) -> None:
+        self._gateway = gateway
         self._topic = gateway.topic_for(topic, bot_prefix=use_bot_prefix)
         self._callback = callback
-        self._sub: Subscriber = gateway._node_context.create_subscriber(  # noqa: SLF001
+        self._stopped = False
+        self._sub: Subscriber = self._subscribe()
+        # ``restart()`` replaces the NodeContext; move this subscription to the new one.
+        gateway.add_restart_hook(self._rebind)
+
+    def _subscribe(self) -> Subscriber:
+        return self._gateway._node_context.create_subscriber(  # noqa: SLF001
             topic=self._topic,
             on_message=self._dispatch,
         )
 
+    def _rebind(self) -> None:
+        """Re-create the subscription on the gateway's current NodeContext."""
+        if not self._stopped:
+            self._sub = self._subscribe()
+
     def _dispatch(self, msg: Any) -> None:
-        """Forward *msg* to the user callback, passing the resolved topic as the second arg."""
+        """Forward *msg* to the user callback with the topic it actually arrived on.
+
+        For wildcard subscriptions (``signals/#``) that is the concrete topic the broker
+        delivered (``signals/buy``), taken from the subscriber's ``last_topic``; it falls
+        back to the subscribed topic when the subscriber has not recorded one.
+        """
+        last_topic = getattr(self._sub, "last_topic", None)
+        topic = last_topic if isinstance(last_topic, str) else self._topic
         try:
-            self._callback(msg, self._topic)
+            self._callback(msg, topic)
         except Exception as exc:  # noqa: BLE001
             _logger.warning(
                 "ETopicListener(%r): callback raised: %s: %s",
@@ -54,4 +73,6 @@ class ETopicListener:
 
     def stop(self) -> None:
         """Stop the underlying commlib subscriber."""
+        self._stopped = True
+        self._gateway.remove_restart_hook(self._rebind)
         self._sub.stop()

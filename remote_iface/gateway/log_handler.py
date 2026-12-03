@@ -9,6 +9,8 @@ from remote_iface.hb_compat.logging_compat import get_logger
 from remote_iface.protocols.messages import LogMessage
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from remote_iface._commlib.wrappers.publisher import Publisher
     from remote_iface.gateway.gateway import MQTTGateway
 
@@ -27,6 +29,11 @@ class MQTTLogHandler(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self._publisher: Publisher | None = None
+        # Loggers the handler is attached to right now (cleared by stop()).
+        self._attached: set[str] = set()
+        # Configured logger names (attach()); survive stop() so a restart re-attaches
+        # them instead of silently losing the patch_loggers() configuration.
+        self._configured: set[str] = set()
 
     # ------------------------------------------------------------------
     # Component protocol
@@ -37,14 +44,27 @@ class MQTTLogHandler(logging.Handler):
         if not gateway._config.enable_log_handler:  # noqa: SLF001
             return
         nc = gateway._node_context  # noqa: SLF001
-        prefix = gateway._config.namespace  # noqa: SLF001
+        prefix = self._topic_prefix(gateway)
         self._publisher = nc.create_publisher(topic=f"{prefix}{_TOPIC_LOG}", msg_type=LogMessage)
         gateway._endpoints.append(self._publisher)  # noqa: SLF001
-        logging.getLogger().addHandler(self)
+        if self._attach_root:
+            logging.getLogger().addHandler(self)
+        # Restore the configured loggers (the root flag is the "" name).
+        self.attach(sorted(self._configured))
+
+    #: Attach to the root logger on start() (hook: hb_compat attaches via ``attach()`` only).
+    _attach_root: bool = True
+
+    def _topic_prefix(self, gateway: MQTTGateway) -> str:
+        """Topic prefix (hook: the hb_compat layer adds the instance id)."""
+        return gateway._config.namespace  # noqa: SLF001
 
     def stop(self, gateway: MQTTGateway) -> None:
-        """Remove from root logger and stop Publisher."""
+        """Remove from root and all attached loggers, and stop Publisher."""
         logging.getLogger().removeHandler(self)
+        for name in self._attached:
+            logging.getLogger(name).removeHandler(self)
+        self._attached.clear()
         if self._publisher is not None:
             try:
                 self._publisher.stop()
@@ -53,6 +73,22 @@ class MQTTLogHandler(logging.Handler):
             if self._publisher in gateway._endpoints:  # noqa: SLF001
                 gateway._endpoints.remove(self._publisher)  # noqa: SLF001
             self._publisher = None
+
+    def attach(self, logger_names: Iterable[str]) -> None:
+        """Idempotently attach this handler to the named loggers.
+
+        Each logger gets ``removeHandler(self)`` then ``addHandler(self)``, so repeated
+        calls never duplicate the handler. Names are detached by stop() and re-attached
+        by the next start().
+        Allowed before start(): the handler is attached but emit() drops records until
+        a publisher exists (start() with enable_log_handler).
+        """
+        for name in logger_names:
+            target = logging.getLogger(name)
+            target.removeHandler(self)
+            target.addHandler(self)
+            self._attached.add(name)
+            self._configured.add(name)
 
     # ------------------------------------------------------------------
     # logging.Handler

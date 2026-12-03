@@ -37,12 +37,16 @@ class MQTTNotifier:
         if not gateway._config.enable_notifier:  # noqa: SLF001
             return
         nc = gateway._node_context  # noqa: SLF001
-        prefix = gateway._config.namespace  # noqa: SLF001
+        prefix = self._topic_prefix(gateway)
         self._publisher = nc.create_publisher(
             topic=f"{prefix}{_TOPIC_NOTIFY}", msg_type=NotifyMessage
         )
         gateway._endpoints.append(self._publisher)  # noqa: SLF001
         gateway._app.register_notifier(self)  # noqa: SLF001
+
+    def _topic_prefix(self, gateway: MQTTGateway) -> str:
+        """Topic prefix (hook: the hb_compat layer adds the instance id)."""
+        return gateway._config.namespace  # noqa: SLF001
 
     def stop(self, gateway: MQTTGateway) -> None:
         """Unregister from app and stop Publisher."""

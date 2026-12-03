@@ -126,7 +126,7 @@ class ConfigCommandMessage:
     class Response:
         """Config command response payload."""
 
-        changes: list[Any] = field(default_factory=list)
+        changes: list[tuple[str, Any]] = field(default_factory=list)
         config: dict[str, Any] = field(default_factory=dict)
         status: int = 0
         msg: str = ""

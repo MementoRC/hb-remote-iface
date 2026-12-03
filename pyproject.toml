@@ -10,11 +10,9 @@ requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
 dependencies = [
     "pydantic>=2",
-    "commlib-py>=0.13.2,<0.14",
-    "paho-mqtt>=1.6.1,<2.0",
-    "aiomqtt>=2.0",
-    "hb-event-bus @ git+https://github.com/MementoRC/hb-event-bus.git@v0.1.0",
-    "hb-logger @ git+https://github.com/MementoRC/hb-logger.git@v0.1.0",
+    "aiomqtt>=2.5,<3",
+    "hb-event-bus @ git+https://github.com/MementoRC/hb-event-bus.git@v0.2.0",
+    "hb-logger @ git+https://github.com/MementoRC/hb-logger.git@v0.2.0",
 ]
 
 [tool.hatch.metadata]
@@ -33,25 +31,35 @@ platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 [tool.pixi.dependencies]
 python = ">=3.12,<3.13"
 pydantic = ">=2"
-paho-mqtt = ">=1.6.1,<2.0"
-commlib-py = ">=0.13.2,<0.14"
+aiomqtt = ">=2.5,<3"
+# Transitive requirements of the hb-* git dependencies (hb-event-bus / hb-logger),
+# supplied from conda-forge so the lock carries no PyPI wheels.
+pandas = "*"
+numpy = "*"
 
 [tool.pixi.feature.dev.dependencies]
 pytest = ">=9.0.3"
 pytest-asyncio = ">=0.21.0"
 pytest-cov = ">=7.1.0"
 pytest-timeout = ">=2.2.0"
-ruff = "=0.15.10"
+ruff = "=0.17.2"
 mypy = ">=1.5.1"
+import-linter = ">=2.0"
 pre-commit = ">=2.15.0"
+bandit = ">=1.8.0"
+pip-audit = "*"
+filelock = "*"
 
 [tool.pixi.feature.ci.dependencies]
-ruff = "=0.15.10"
+ruff = "=0.17.2"
 mypy = ">=1.5.1"
+import-linter = ">=2.0"
 pytest = ">=9.0.3"
 pytest-cov = ">=7.1.0"
 pytest-timeout = ">=2.2.0"
 bandit = ">=1.8.0"
+pip-audit = "*"
+filelock = "*"
 pre-commit = ">=2.15.0"
 hatchling = ">=1.18"
 
@@ -73,10 +81,24 @@ format = "ruff format remote_iface tests"
 format-check = "ruff format --check remote_iface tests"
 typecheck = "mypy remote_iface"
 build = "hatchling build"
-check-commlib-isolation = "bash scripts/check_commlib_isolation.sh"
-quality = { depends-on = ["lint", "format-check", "typecheck"] }
+check-aiomqtt-isolation = "bash scripts/check_aiomqtt_isolation.sh"
+check-conda-first = "python scripts/check_conda_first.py"
+lint-boundaries = "lint-imports"
+bandit-security = "bandit -c pyproject.toml -r remote_iface --severity-level medium --confidence-level medium"
+safety-check = "pip-audit --skip-editable"
+quality = { depends-on = ["check-conda-first", "lint", "format-check", "typecheck", "lint-boundaries", "bandit-security"] }
 coverage = "pytest tests/ --cov=remote_iface --cov-report=term-missing"
-check = { depends-on = ["check-commlib-isolation", "quality", "typecheck", "coverage"] }
+check = { depends-on = ["check-conda-first", "check-aiomqtt-isolation", "quality", "typecheck", "coverage"] }
+
+[tool.importlinter]
+root_package = "remote_iface"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "remote_iface never imports hummingbot (ADR 0001)"
+type = "forbidden"
+source_modules = ["remote_iface"]
+forbidden_modules = ["hummingbot"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -112,12 +134,8 @@ disallow_untyped_defs = true
 # once the Python 3.12 baseline transition is done.
 disable_error_code = ["type-arg"]
 
-[[tool.mypy.overrides]]
-# hb-event-bus and hb-logger do not ship a py.typed marker yet, so mypy
-# refuses to analyse them ([import-untyped]). Drop this once both packages
-# publish py.typed.
-module = ["event_bus", "logger"]
-ignore_missing_imports = true
+[tool.bandit]
+exclude_dirs = ["tests", ".pixi", ".worktrees"]
 
 [tool.coverage.run]
 branch = true

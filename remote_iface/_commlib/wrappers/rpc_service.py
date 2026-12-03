@@ -54,6 +54,7 @@ class RPCService(Endpoint):
             thread_name_prefix=f"rpc-{self._rpc_name}",
         )
         self._nc._command_table[self._rpc_name] = (self._msg_type, self._dispatch)  # noqa: SLF001
+        self._nc._subscribe_live(self._rpc_name)  # noqa: SLF001
 
     def _dispatch(self, request: object) -> Future:
         """Submit the handler call onto this service's OWN bounded executor and return

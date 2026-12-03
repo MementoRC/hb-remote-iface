@@ -1,0 +1,32 @@
+version: 2
+updates:
+  # No "pip" ecosystem: dependencies are conda-first (conda-forge). The pip-side
+  # pins in pyproject.toml are mirrors enforced by scripts/check_conda_first.py.
+
+  # Enable version updates for GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "development"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "MementoRC"
+    assignees:
+      - "MementoRC"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    labels:
+      - "dependencies"
+      - "github-actions"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

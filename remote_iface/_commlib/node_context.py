@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import time
 import typing
 from typing import TYPE_CHECKING, Any
 
-from remote_iface._commlib.serialization import serialize
+from remote_iface._commlib.serialization import make_primitive, to_data
 from remote_iface._commlib.wrappers.publisher import Publisher
 from remote_iface._commlib.wrappers.rpc_service import RPCService
 from remote_iface._commlib.wrappers.subscriber import Subscriber
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 _logger = get_logger("remote_iface.NodeContext")
 
 _RECONNECT_INTERVAL_S = 5.0
+#: Upstream ``MQTT_STATUS_CODE.ERROR`` for replies that cannot be encoded.
+_RPC_ERROR_STATUS = 400
 
 
 class NodeContext:
@@ -46,6 +49,8 @@ class NodeContext:
         self._transport_factory: TransportFactory = transport_factory
         self._wrappers: list[Endpoint] = []
         self._started: bool = False
+        # Serializes start()/stop() so concurrent transitions cannot interleave.
+        self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
 
         # Deferred import to avoid a circular import: hb_compat/__init__.py ->
         # factory.py -> gateway/gateway.py -> _commlib.node_context (this module). A
@@ -61,6 +66,14 @@ class NodeContext:
         self._stopped: asyncio.Event = asyncio.Event()
         self._connected: bool = False
         self._outgoing: asyncio.Queue[tuple[str, bytes, int]] = asyncio.Queue()
+        # Outgoing enqueues are accepted only between start() and the beginning of stop();
+        # the lock makes the accept-check and the enqueue atomic w.r.t. stop().
+        self._accepting: bool = False
+        self._accept_lock: threading.Lock = threading.Lock()
+        # Live aiomqtt client while connected, and the topics already subscribed on it.
+        self._client: Any = None
+        self._live_topics: set[str] = set()
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         # Pub/Sub callbacks keyed by topic pattern (supports +/# wildcards).
         self._sub_callbacks: dict[str, list[Callable[[Any, str], None]]] = {}
         # RPC handlers keyed by exact command topic.
@@ -71,27 +84,50 @@ class NodeContext:
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Bind pending wrappers, launch the connection loop as a background task."""
-        if self._started:
-            return
-        self._loop = asyncio.get_running_loop()
-        self._stopped.clear()
-        self._run_task = self._loop.create_task(
-            self._run(), name=f"mqtt-nodecontext-{self._node_name}"
-        )
-        await asyncio.sleep(0)
-        self._started = True
+        """Bind pending wrappers, launch the connection loop as a background task.
+
+        Lifecycle transitions are serialized: a concurrent ``start()`` waits for the one
+        in flight and then sees ``_started`` already set, so only one connection task
+        ever exists and ``stop()`` always holds the handle of the live one.
+        """
+        async with self._lifecycle_lock:
+            if self._started:
+                return
+            self._loop = asyncio.get_running_loop()
+            self._stopped.clear()
+            with self._accept_lock:
+                self._accepting = True
+            self._run_task = self._loop.create_task(
+                self._run(), name=f"mqtt-nodecontext-{self._node_name}"
+            )
+            await asyncio.sleep(0)
+            self._started = True
 
     async def stop(self) -> None:
-        """Cancel the connection loop and wait for it to exit."""
+        """Cancel the connection loop and wait for it to exit.
+
+        Outgoing enqueues are rejected from the moment shutdown begins, and anything
+        still queued is discarded, so nothing is replayed by a later ``start()``.
+        """
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         if not self._started:
             return
+        with self._accept_lock:
+            self._accepting = False
         self._stopped.set()
         if self._run_task is not None:
             self._run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._run_task
             self._run_task = None
+        for task in list(self._bg_tasks):
+            task.cancel()
+        self._bg_tasks.clear()
+        while not self._outgoing.empty():
+            self._outgoing.get_nowait()
         self._connected = False
         self._started = False
 
@@ -106,8 +142,10 @@ class NodeContext:
                 client = typing.cast("aiomqtt.Client", self._transport_factory())
                 async with client:
                     self._connected = True
+                    self._live_topics.clear()
+                    self._client = client
                     for topic in self._desired_subscriptions():
-                        await client.subscribe(topic, qos=0)
+                        await self._ensure_subscribed(topic)
                     tasks = [
                         self._loop.create_task(self._drain_outgoing(client)),
                         self._loop.create_task(self._dispatch_incoming(client)),
@@ -136,6 +174,8 @@ class NodeContext:
                 )
             finally:
                 self._connected = False
+                self._client = None
+                self._live_topics.clear()
                 for t in tasks:
                     t.cancel()
                 if tasks:
@@ -147,6 +187,50 @@ class NodeContext:
 
     def _desired_subscriptions(self) -> list[str]:
         return list(self._sub_callbacks.keys()) + list(self._command_table.keys())
+
+    async def _ensure_subscribed(self, topic: str) -> None:
+        """Subscribe *topic* on the live client once per connection (loop thread only)."""
+        client = self._client
+        if client is None or topic in self._live_topics:
+            return
+        self._live_topics.add(topic)
+        try:
+            # RPC command topics subscribe at QoS 1 (clients publish commands at QoS 1;
+            # a QoS 0 subscription would downgrade delivery). Pub/Sub stays at QoS 0.
+            qos = 1 if topic in self._command_table else 0
+            await client.subscribe(topic, qos=qos)
+        except BaseException:
+            self._live_topics.discard(topic)
+            raise
+
+    def _subscribe_live(self, topic: str) -> None:
+        """Apply a newly registered *topic* to the live connection (any thread).
+
+        Registrations made while connected only touch the callback tables; without this
+        the broker would not deliver anything until the next reconnect. The subscribe
+        runs on the loop that owns the connection. While disconnected this is a no-op:
+        ``_run`` subscribes every registered topic on (re)connect.
+        """
+        loop = self._loop
+        if loop is None or self._client is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._spawn_subscribe, topic)
+
+    def _spawn_subscribe(self, topic: str) -> None:
+        if self._client is None or self._loop is None or topic in self._live_topics:
+            return
+        task = self._loop.create_task(self._ensure_subscribed(topic))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_subscribe_done)
+
+    def _on_subscribe_done(self, task: asyncio.Task[None]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            _logger.warning(
+                "NodeContext(%r): live subscribe failed (retried on reconnect): %s",
+                self._node_name,
+                task.exception(),
+            )
 
     async def _drain_outgoing(self, client: Any) -> None:
         while True:
@@ -177,25 +261,24 @@ class NodeContext:
                 self._dispatch_rpc(topic, data)
                 continue
 
-            matches = [
-                (pattern, callbacks)
-                for pattern, callbacks in self._sub_callbacks.items()
+            # Fan out to EVERY matching subscription: an exact-topic listener must not
+            # shadow an overlapping wildcard one (e.g. the external-events dispatcher).
+            callbacks = [
+                cb
+                for pattern, registered in list(self._sub_callbacks.items())
                 if self._topic_matches(pattern, topic)
+                for cb in registered
             ]
-            if matches:
-                _best_pattern, best_callbacks = max(
-                    matches, key=lambda pc: self._pattern_specificity(pc[0])
-                )
-                for cb in list(best_callbacks):
-                    try:
-                        cb(data, topic)
-                    except Exception:  # noqa: BLE001
-                        _logger.error(
-                            "NodeContext(%r): subscriber callback raised on %r",
-                            self._node_name,
-                            topic,
-                            exc_info=True,
-                        )
+            for cb in callbacks:
+                try:
+                    cb(data, topic)
+                except Exception:  # noqa: BLE001
+                    _logger.error(
+                        "NodeContext(%r): subscriber callback raised on %r",
+                        self._node_name,
+                        topic,
+                        exc_info=True,
+                    )
 
     def _dispatch_rpc(self, topic: str, payload: dict[str, Any]) -> None:
         """Runs inline on the event loop thread — request coercion is cheap, and the
@@ -239,19 +322,32 @@ class NodeContext:
                 "NodeContext(%r): RPC handler raised on %r", self._node_name, topic, exc_info=True
             )
             return
-        self._enqueue_outgoing(reply_to, self._wrap_response(response), qos=1)
+        try:
+            body = self._wrap_response(response)
+        except Exception as exc:  # noqa: BLE001
+            # Never leave the client waiting: answer with a structured error instead.
+            _logger.error(
+                "NodeContext(%r): RPC reply on %r not encodable: %s", self._node_name, topic, exc
+            )
+            body = self._wrap_response(
+                {"status": _RPC_ERROR_STATUS, "msg": f"reply not encodable: {exc}"}
+            )
+        try:
+            self._enqueue_outgoing(reply_to, body, qos=1)
+        except RuntimeError as exc:
+            _logger.debug(
+                "NodeContext(%r): RPC reply to %r dropped: %s", self._node_name, topic, exc
+            )
 
     def _wrap_response(self, response: Any) -> bytes:
         """Build the reply envelope. Milliseconds timestamp matches upstream exactly
         (hummingbot/remote_iface/mqtt.py:647-658) — see decision-d9106708.
 
-        Reuses serialization.serialize()'s pydantic/dataclass/dict extraction logic
-        (via a plain dict re-serialize) instead of duplicating slots=True handling here.
+        Reuses serialization.to_data()'s pydantic/dataclass/dict extraction, then
+        normalizes values (Decimal -> float, unknown -> str) to upstream's wire format
+        via make_primitive().
         """
-        # serialize() already knows how to coerce pydantic models, dataclasses (incl.
-        # slots=True), and plain dicts into JSON bytes — round-trip through it once to
-        # get a plain dict for the "data" field without re-implementing that logic.
-        data = json.loads(serialize(response))
+        data = make_primitive(to_data(response))
         body = {
             "header": {
                 "reply_to": "",
@@ -279,21 +375,26 @@ class NodeContext:
                 return False
         return len(p_parts) == len(t_parts)
 
-    @staticmethod
-    def _pattern_specificity(pattern: str) -> tuple[int, int]:
-        """Higher tuple = more specific. Literal (non-wildcard) segment count is the
-        primary key; a trailing multi-level '#' wildcard ranks below patterns without
-        one, since '#' can match arbitrarily many additional segments."""
-        parts = pattern.split("/")
-        literal_count = sum(1 for p in parts if p not in ("+", "#"))
-        has_hash = "#" in parts
-        return (literal_count, 0 if has_hash else 1)
-
     def _enqueue_outgoing(self, topic: str, payload: bytes, qos: int) -> None:
         """Thread-safe enqueue — callable from the event loop thread or a worker thread
-        (RPC handlers run in RPCService's owned ThreadPoolExecutor, a different thread)."""
+        (RPC handlers run in RPCService's owned ThreadPoolExecutor, a different thread).
+
+        Raises ``RuntimeError`` once ``stop()`` has begun (or before ``start()``): the
+        accept-check and the hand-off to the loop are atomic w.r.t. ``stop()``.
+        """
         assert self._loop is not None
-        self._loop.call_soon_threadsafe(self._outgoing.put_nowait, (topic, payload, qos))
+        with self._accept_lock:
+            if not self._accepting:
+                raise RuntimeError(
+                    f"NodeContext({self._node_name!r}) is not accepting outgoing messages "
+                    f"(stopping or stopped): dropped {topic!r}"
+                )
+            self._loop.call_soon_threadsafe(self._put_outgoing, (topic, payload, qos))
+
+    def _put_outgoing(self, item: tuple[str, bytes, int]) -> None:
+        """Loop-thread half of the enqueue; drops items that raced with stop()."""
+        if self._accepting:
+            self._outgoing.put_nowait(item)
 
     # ------------------------------------------------------------------
     # Factory methods (API unchanged from the commlib-based version)

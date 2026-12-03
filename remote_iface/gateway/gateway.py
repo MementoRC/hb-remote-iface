@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 from remote_iface._commlib.node_context import NodeContext
 from remote_iface._commlib.transport import TransportConfig, default_mqtt_transport_factory
@@ -16,10 +16,14 @@ from remote_iface.hb_compat.logging_compat import get_logger
 from remote_iface.protocols.app import HummingbotAppProtocol
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from remote_iface._commlib.wrappers.endpoint import Endpoint
     from remote_iface.protocols.config import BrokerConfig, GatewayConfig
 
 _logger = get_logger("remote_iface.MQTTGateway")
+
+_T = TypeVar("_T")
 
 
 @runtime_checkable
@@ -74,6 +78,7 @@ class MQTTGateway:
         self._node_context: NodeContext = _make_node_context(broker_config, config.namespace)
         self._components: list[Component] = []
         self._endpoints: list[Endpoint] = []
+        self._restart_hooks: list[Callable[[], None]] = []
         self._running: bool = False
         self._health_task: asyncio.Task[None] | None = None
         self._consecutive_failures: int = 0
@@ -90,6 +95,24 @@ class MQTTGateway:
                 "before the gateway is started."
             )
         self._components.append(component)
+
+    def adopt_component(self, component: Component) -> None:
+        """Take ownership of a component that was already started (idempotent).
+
+        Unlike ``add_component`` this is allowed while running: ``stop()`` then tears the
+        component down, and a later ``start()``/``restart()`` starts it again.
+        """
+        if not any(component is existing for existing in self._components):
+            self._components.append(component)
+
+    def add_restart_hook(self, hook: Callable[[], None]) -> None:
+        """Call *hook* after ``restart()`` has replaced the NodeContext, before start."""
+        self._restart_hooks.append(hook)
+
+    def remove_restart_hook(self, hook: Callable[[], None]) -> None:
+        """Remove a hook registered with ``add_restart_hook`` (no-op if absent)."""
+        with contextlib.suppress(ValueError):
+            self._restart_hooks.remove(hook)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -134,10 +157,19 @@ class MQTTGateway:
             return
 
         # Cancel the health monitoring task.
-        if self._health_task is not None and not self._health_task.done():
-            self._health_task.cancel()
+        # A health-triggered restart() runs stop() from inside the health task itself:
+        # cancelling/awaiting ourselves would be swallowed by the suppress below and
+        # leave this monitor alive next to the one start() creates. Skip it; the loop
+        # exits after restart() returns (see _health_loop).
+        health_task = self._health_task
+        if (
+            health_task is not None
+            and not health_task.done()
+            and health_task is not asyncio.current_task()
+        ):
+            health_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._health_task
+                await health_task
         self._health_task = None
 
         # Stop components in reverse order.
@@ -169,6 +201,11 @@ class MQTTGateway:
         await self.stop()
         self._endpoints.clear()
         self._node_context = _make_node_context(self._broker_config, self._config.namespace)
+        for hook in list(self._restart_hooks):
+            try:
+                hook()
+            except Exception as exc:  # noqa: BLE001
+                _logger.error("Restart hook raised: %s: %s — continuing", type(exc).__name__, exc)
         await self.start()
 
     # ------------------------------------------------------------------
@@ -203,6 +240,8 @@ class MQTTGateway:
                         _logger.error("MQTTGateway: health failure threshold reached — restarting")
                         self._consecutive_failures = 0
                         await self.restart()
+                        # restart() started a fresh monitor: this one hands off and exits.
+                        return
         except asyncio.CancelledError:
             pass
 
@@ -218,6 +257,22 @@ class MQTTGateway:
     def is_running(self) -> bool:
         """Return True if the gateway has been started and not yet stopped."""
         return self._running
+
+    @property
+    def health(self) -> bool:
+        """Sync health flag: True while running and the transport is connected.
+
+        Mirrors the in-tree ``MQTTGateway.health`` property, which hosts poll
+        with ``asyncio.sleep``. Use ``is_healthy()`` from async code.
+        """
+        return self._running and self._node_context.is_healthy()
+
+    def get_component(self, cls: type[_T]) -> _T | None:
+        """Return the first registered component that is an instance of ``cls``, or None."""
+        for component in self._components:
+            if isinstance(component, cls):
+                return component
+        return None
 
     async def is_healthy(self) -> bool:
         """Delegate health check to the underlying NodeContext."""

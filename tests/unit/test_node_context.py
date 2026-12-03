@@ -169,14 +169,12 @@ async def test_subscriber_wildcard_topic_matches() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dispatch_prefers_most_specific_pattern_over_wildcard() -> None:
-    """Regression for issue #13: NodeContext._dispatch_incoming fires callbacks for
-    EVERY matching topic pattern instead of only the most specific one. When an
-    exact-topic subscriber (e.g. EEventListenerFactory's ``external/foo``) and a
-    wildcard subscriber (e.g. MQTTExternalEvents' ``external/+``) are both registered
-    on the same NodeContext, a message on ``external/foo`` must be delivered only to
-    the exact-topic subscriber — not to both, which duplicates delivery to the app
-    layer."""
+async def test_dispatch_fans_out_to_exact_and_wildcard_subscriptions() -> None:
+    """Codex #68 finding 7: an exact-topic subscriber (e.g. an ETopicListener on
+    ``external/foo``) must NOT shadow an overlapping wildcard subscriber (e.g. the
+    external-events dispatcher on ``external/+``). Both receive the message once.
+    (Issue #13's duplicate delivery is solved structurally: EEventListenerFactory rides
+    on the dispatcher + event bus instead of opening its own raw subscription.)"""
     from remote_iface._commlib.node_context import NodeContext
     from remote_iface._commlib.serialization import serialize
 
@@ -194,10 +192,130 @@ async def test_dispatch_prefers_most_specific_pattern_over_wildcard() -> None:
     await nc.stop()
 
     assert exact_received == [{"v": 1}]
-    assert wildcard_received == [], (
-        "wildcard subscriber fired even though an exact-topic match exists — "
-        "message delivered twice (see issue #13)"
+    assert wildcard_received == [{"v": 1}]
+
+
+async def test_stopping_exact_listener_removes_empty_entry_and_keeps_wildcard_delivery() -> None:
+    from remote_iface._commlib.node_context import NodeContext
+    from remote_iface._commlib.serialization import serialize
+
+    msg = _FakeMessage("external/foo", serialize({"v": 1}))
+    fake_client = _FakeAiomqttClient(incoming=[msg])
+    nc = NodeContext(node_name="n1", transport_factory=lambda: fake_client)
+
+    wildcard_received: list[object] = []
+    exact = nc.create_subscriber(topic="external/foo", on_message=lambda _m: None, msg_type=None)
+    nc.create_subscriber(topic="external/+", on_message=wildcard_received.append, msg_type=None)
+    exact.stop()
+
+    assert "external/foo" not in nc._sub_callbacks
+    await nc.start()
+    await asyncio.sleep(0.05)
+    await nc.stop()
+    assert wildcard_received == [{"v": 1}]
+
+
+async def test_concurrent_starts_create_a_single_connection_task() -> None:
+    from remote_iface._commlib.node_context import NodeContext
+
+    connections = 0
+
+    def _factory() -> _FakeAiomqttClient:
+        nonlocal connections
+        connections += 1
+        return _FakeAiomqttClient()
+
+    nc = NodeContext(node_name="n1", transport_factory=_factory)
+    await asyncio.gather(nc.start(), nc.start(), nc.start())
+    await asyncio.sleep(0.05)
+    assert connections == 1
+
+    live_task = nc._run_task
+    await nc.stop()
+    assert live_task is not None and live_task.done()
+    assert nc._run_task is None
+
+
+async def test_rpc_topics_subscribe_at_qos1_initially_and_live() -> None:
+    from remote_iface._commlib.node_context import NodeContext
+
+    qos_by_topic: dict[str, int] = {}
+
+    class _QosClient(_FakeAiomqttClient):
+        async def subscribe(self, topic: str, qos: int = 0) -> None:
+            qos_by_topic[topic] = qos
+
+    nc = NodeContext(node_name="n1", transport_factory=lambda: _QosClient())
+    nc.create_rpc(rpc_name="cmd/early", msg_type=dict, on_request=lambda _r: {})
+    nc.create_subscriber(topic="pub/early", on_message=lambda _m: None, msg_type=None)
+    await nc.start()
+    await asyncio.sleep(0.05)
+    nc.create_rpc(rpc_name="cmd/late", msg_type=dict, on_request=lambda _r: {})
+    nc.create_subscriber(topic="pub/late", on_message=lambda _m: None, msg_type=None)
+    await asyncio.sleep(0.05)
+    await nc.stop()
+
+    assert qos_by_topic == {"cmd/early": 1, "pub/early": 0, "cmd/late": 1, "pub/late": 0}
+
+
+async def test_rpc_reply_with_decimal_is_encoded_as_float() -> None:
+    import json
+    from decimal import Decimal
+
+    from remote_iface._commlib.node_context import NodeContext
+    from remote_iface._commlib.serialization import serialize
+
+    envelope = {"header": {"reply_to": "reply/dec"}, "data": {}}
+    fake_client = _FakeAiomqttClient(incoming=[_FakeMessage("cmd/dec", serialize(envelope))])
+    nc = NodeContext(node_name="n1", transport_factory=lambda: fake_client)
+    nc.create_rpc(
+        rpc_name="cmd/dec",
+        msg_type=dict,
+        on_request=lambda _r: {"price": Decimal("1.5"), "odd": object, "n": -3},
     )
+    await nc.start()
+    await asyncio.sleep(0.2)
+    await nc.stop()
+
+    (topic, payload, _qos) = fake_client.published[0]
+    data = json.loads(payload)["data"]
+    assert topic == "reply/dec"
+    assert data["price"] == 1.5
+    assert isinstance(data["odd"], str)
+    assert data["n"] == -3
+
+
+async def test_rpc_unencodable_reply_returns_structured_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from remote_iface._commlib import node_context as nc_module
+    from remote_iface._commlib.node_context import NodeContext
+    from remote_iface._commlib.serialization import serialize
+
+    real = nc_module.make_primitive
+    calls = {"n": 0}
+
+    def _failing_once(val: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TypeError("boom")
+        return real(val)
+
+    monkeypatch.setattr(nc_module, "make_primitive", _failing_once)
+    envelope = {"header": {"reply_to": "reply/err"}, "data": {}}
+    fake_client = _FakeAiomqttClient(incoming=[_FakeMessage("cmd/err", serialize(envelope))])
+    nc = NodeContext(node_name="n1", transport_factory=lambda: fake_client)
+    nc.create_rpc(rpc_name="cmd/err", msg_type=dict, on_request=lambda _r: {"ok": True})
+    await nc.start()
+    await asyncio.sleep(0.2)
+    await nc.stop()
+
+    (topic, payload, qos) = fake_client.published[0]
+    data = json.loads(payload)["data"]
+    assert (topic, qos, data["status"]) == ("reply/err", 1, 400)
+    assert "boom" in data["msg"]
 
 
 @pytest.mark.asyncio
