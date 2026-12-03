@@ -24,7 +24,11 @@ No ``hummingbot.*`` symbols are imported here.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Any, ClassVar
+import sys
+import time
+from dataclasses import asdict, is_dataclass
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from remote_iface.gateway.commands import MQTTCommands as _CoreCommands
 from remote_iface.gateway.log_handler import MQTTLogHandler as _CoreLogHandler
@@ -33,7 +37,8 @@ from remote_iface.gateway.notifier import MQTTNotifier as _CoreNotifier
 from remote_iface.gateway.status import MQTTStatusUpdates as _CoreStatus
 from remote_iface.hb_compat.external import TopicSpecs
 from remote_iface.hb_compat.external_dispatch import ExternalEventDispatcher as _Dispatcher
-from remote_iface.hb_compat.messages import compat_type_for, normalize_request
+from remote_iface.hb_compat.logging_compat import get_logger
+from remote_iface.hb_compat.messages import InternalEventMessage, compat_type_for, normalize_request
 from remote_iface.hb_compat.mqtt_gateway import MQTTGateway as CompatMQTTGateway
 from remote_iface.hb_compat.mqtt_gateway import normalize_namespace
 
@@ -41,6 +46,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from remote_iface.gateway.gateway import MQTTGateway as CoreMQTTGateway
+
+_logger = get_logger(__name__)
 
 
 class _Bound:
@@ -105,13 +112,140 @@ class MQTTCommands(_Bound, _CoreCommands):
         return _normalized
 
 
+#: Market events forwarded upstream (``MQTTMarketEventForwarder._market_event_pairs``).
+_FORWARDED_MARKET_EVENTS: tuple[str, ...] = (
+    "BuyOrderCreated",
+    "BuyOrderCompleted",
+    "SellOrderCreated",
+    "SellOrderCompleted",
+    "OrderFilled",
+    "OrderFailure",
+    "OrderCancelled",
+    "OrderExpired",
+    "FundingPaymentCompleted",
+    "RangePositionLiquidityAdded",
+    "RangePositionLiquidityRemoved",
+    "RangePositionUpdateFailure",
+)
+
+
+def _host_attr(module: str, name: str) -> Any:
+    """Look up *name* in a host module that is ALREADY loaded (never imports it).
+
+    The package must not import ``hummingbot`` (ADR 0001); a running host has its event
+    classes in ``sys.modules`` already, so reading them there is duck-typing, not importing.
+    """
+    return getattr(sys.modules.get(module), name, None)
+
+
+class _SourceInfoListener:
+    """Pure-python stand-in for the host's ``SourceInfoEventForwarder`` listener."""
+
+    current_event_tag: int = 0
+    current_event_caller: Any = None
+
+    def __init__(self, to_function: Callable[[int, Any, Any], None]) -> None:
+        self._to_function = to_function
+
+    def __call__(self, arg: Any) -> None:
+        self._to_function(self.current_event_tag, self.current_event_caller, arg)
+
+
+def _primitivize(val: Any) -> Any:
+    """Upstream ``_primitivize_event_value``: Decimal -> float, fees via ``to_json()``."""
+    if isinstance(val, dict):
+        return {k: _primitivize(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_primitivize(v) for v in val]
+    if isinstance(val, Decimal):
+        return float(val)
+    if callable(getattr(val, "to_json", None)):
+        return _primitivize(val.to_json())
+    return val
+
+
 class MQTTMarketEventForwarder(_Bound, _CoreForwarder):
+    """Forward the host's market events like upstream: listen on ``hb_app.markets``.
+
+    ``subscribe_now`` registers a listener with every connector in ``hb_app.markets``
+    (duck-typed ``add_listener`` / ``remove_listener``), and ``stop`` removes them again.
+    The adapter's private callback list is NOT used: market events never reach it.
+    """
+
     _start_on_construct: ClassVar[bool] = False
     _topic_suffix: str = TopicSpecs.INTERNAL_EVENTS
 
     def __init__(self, hb_app: Any, gateway: CompatMQTTGateway | CoreMQTTGateway) -> None:
         self._bind(hb_app, gateway)
         _CoreForwarder.__init__(self)
+        self._host_registrations: list[tuple[Any, Any, Any]] = []
+        self._event_types: dict[int, str] = {}
+
+    def subscribe_now(self, app: Any) -> None:
+        """Listen on every connector in ``hb_app.markets`` (idempotent, as upstream's
+        forwarder is created once markets are initialized)."""
+        if self._publisher is None:
+            _logger.debug("MQTTMarketEventForwarder: subscribe_now ignored: not started")
+            return
+        if self._subscribed:
+            return
+        market_event = _host_attr("hummingbot.core.event.events", "MarketEvent")
+        markets_of = getattr(getattr(self._hb_app, "markets", None), "values", None)
+        if market_event is None or markets_of is None:
+            _logger.warning("MQTTMarketEventForwarder: host markets/MarketEvent unavailable")
+            return
+        factory = (
+            _host_attr("hummingbot.core.event.event_forwarder", "SourceInfoEventForwarder")
+            or _SourceInfoListener
+        )
+        listener = factory(self._send_mqtt_event)
+        tags = [getattr(market_event, name) for name in _FORWARDED_MARKET_EVENTS]
+        self._event_types = {tag.value: tag.name for tag in tags}
+        for market in list(markets_of()):
+            for tag in tags:
+                market.add_listener(tag, listener)
+                self._host_registrations.append((market, tag, listener))
+        self._subscribed = bool(self._host_registrations)
+
+    def stop(self, gateway: CoreMQTTGateway | None = None) -> None:
+        """Remove the host listeners, then stop the publisher."""
+        for market, tag, listener in self._host_registrations:
+            try:
+                market.remove_listener(tag, listener)
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("MQTTMarketEventForwarder: remove_listener raised: %s", exc)
+        self._host_registrations.clear()
+        super().stop(gateway)
+
+    def _send_mqtt_event(self, event_tag: int, _pubsub: Any, event: Any) -> None:
+        """Publish a market event in upstream's ``InternalEventMessage`` shape."""
+        if self._publisher is None:
+            return
+        if is_dataclass(event) and not isinstance(event, type):
+            data = asdict(event)
+        elif isinstance(event, tuple) and hasattr(event, "_fields"):
+            data = cast("Any", event)._asdict()
+        else:
+            try:
+                data = dict(event)
+            except (TypeError, ValueError):
+                data = {}
+        timestamp = data.pop("timestamp", None)
+        if timestamp is None:
+            timestamp = time.time()
+        for key in ("type", "order_type", "trade_type"):
+            if key in data:
+                data[key] = str(data[key])
+        try:
+            self._publisher.publish(
+                InternalEventMessage(
+                    timestamp=int(timestamp),
+                    type=self._event_types.get(event_tag, "Unknown"),
+                    data=_primitivize(data),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("MQTTMarketEventForwarder: publish failed: %s", exc)
 
 
 class MQTTNotifier(_Bound, _CoreNotifier):

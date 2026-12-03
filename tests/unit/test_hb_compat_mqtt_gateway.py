@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import logging
+import sys
+import types
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -198,17 +202,77 @@ async def test_patch_loggers_noop_when_log_handler_disabled() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_start_market_events_fw_subscribes_once() -> None:
-    gw, _ = _make_compat(asyncio.get_running_loop())
-    adapter = gw.gateway.app
+class _FakeMarketEvent(enum.Enum):
+    BuyOrderCreated = 200
+    BuyOrderCompleted = 102
+    SellOrderCreated = 201
+    SellOrderCompleted = 103
+    OrderFilled = 107
+    OrderFailure = 198
+    OrderCancelled = 106
+    OrderExpired = 108
+    FundingPaymentCompleted = 202
+    RangePositionLiquidityAdded = 300
+    RangePositionLiquidityRemoved = 301
+    RangePositionUpdateFailure = 303
+
+
+class _FakeMarket:
+    """Host connector stand-in: records PubSub-style add/remove_listener calls."""
+
+    def __init__(self) -> None:
+        self.listeners: list[tuple[object, object]] = []
+
+    def add_listener(self, tag: object, listener: object) -> None:
+        self.listeners.append((tag, listener))
+
+    def remove_listener(self, tag: object, listener: object) -> None:
+        self.listeners.remove((tag, listener))
+
+
+@pytest.fixture
+def host_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expose a host ``MarketEvent`` enum the way a running host does (``sys.modules``)."""
+    module = types.ModuleType("hummingbot.core.event.events")
+    module.MarketEvent = _FakeMarketEvent  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hummingbot.core.event.events", module)
+
+
+async def test_start_market_events_fw_listens_on_host_markets_once(host_events: None) -> None:
+    gw, app = _make_compat(asyncio.get_running_loop())
+    market = _FakeMarket()
+    app.markets = {"binance": market}
     await gw.gateway.start()
     try:
-        assert adapter._market_event_callbacks == []
         gw.start_market_events_fw()
         gw.start_market_events_fw()
-        for callback in list(adapter._strategy_loaded_callbacks):
-            callback()
-        assert len(adapter._market_event_callbacks) == 1
+        assert {tag for tag, _ in market.listeners} == set(_FakeMarketEvent)
+        assert len(market.listeners) == len(_FakeMarketEvent)
+        # The adapter's private list is never used: market events cannot reach it.
+        assert gw.gateway.app._market_event_callbacks == []
+    finally:
+        await gw.gateway.stop()
+    assert market.listeners == []
+
+
+async def test_market_event_is_published_in_upstream_shape(host_events: None) -> None:
+    gw, app = _make_compat(asyncio.get_running_loop())
+    market = _FakeMarket()
+    app.markets = {"binance": market}
+    await gw.gateway.start()
+    try:
+        gw.start_market_events_fw()
+        forwarder = gw.gateway.get_component(MQTTMarketEventForwarder)
+        assert forwarder is not None
+        forwarder._publisher = MagicMock()
+        _tag, listener = next(
+            (t, listener) for t, listener in market.listeners if t is _FakeMarketEvent.OrderFilled
+        )
+        listener.current_event_tag = _FakeMarketEvent.OrderFilled.value  # type: ignore[attr-defined]
+        listener({"timestamp": 12.7, "price": Decimal("1.5"), "order_id": "o1"})  # type: ignore[operator]
+        message = forwarder._publisher.publish.call_args.args[0]
+        assert (message.timestamp, message.type) == (12, "OrderFilled")
+        assert message.data == {"price": 1.5, "order_id": "o1"}
     finally:
         await gw.gateway.stop()
 

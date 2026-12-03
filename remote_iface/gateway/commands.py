@@ -250,7 +250,13 @@ class MQTTCommands:
     def _handle_status(self, req: StatusCommandMessage.Request) -> StatusCommandMessage.Response:
         response = StatusCommandMessage.Response()
         try:
-            if not req.async_backend:
+            if req.async_backend:
+                # Upstream: fire-and-forget the host's status command on its loop.
+                status_cmd = getattr(self._app, "status", None)
+                if status_cmd is None:
+                    raise RuntimeError("host app has no status() command for async_backend")
+                self._app.ev_loop.call_soon_threadsafe(status_cmd)
+            else:
                 result = self._call_async(self._app.strategy_status())
                 response.msg = result or ""
             response.status = MQTTStatusCode.SUCCESS

@@ -116,6 +116,10 @@ class HummingbotAppAdapter:
     def stop(self, skip_order_cancellation: bool = False) -> None:
         self._app.stop(skip_order_cancellation=skip_order_cancellation)
 
+    def status(self) -> None:
+        """Run the host's (sync) ``status`` command; used by async-backend status requests."""
+        self._app.status()
+
     def history(self, days: float, verbose: bool, precision: int) -> None:
         self._app.history(days=days, verbose=verbose, precision=precision)
 

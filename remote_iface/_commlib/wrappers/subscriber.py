@@ -57,6 +57,9 @@ class Subscriber(Endpoint):
             callbacks = self._nc._sub_callbacks.get(self.topic, [])  # noqa: SLF001
             if self._edge_callback in callbacks:
                 callbacks.remove(self._edge_callback)
+            if not callbacks:
+                # Drop the emptied entry so it is not re-subscribed on reconnect.
+                self._nc._sub_callbacks.pop(self.topic, None)  # noqa: SLF001
 
     @property
     def on_message(self) -> Callable[[object], None]:
