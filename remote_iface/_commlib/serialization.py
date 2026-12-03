@@ -6,14 +6,31 @@ encoding added no behavior beyond str->bytes framing that stdlib json doesn't al
 
 import dataclasses
 import json
+from decimal import Decimal
 from typing import Any
 
 
-def serialize(message: Any) -> bytes:
-    """Encode a message to UTF-8 JSON bytes.
+def make_primitive(val: Any) -> Any:
+    """Coerce *val* to JSON primitives using upstream's wire rules.
 
-    Accepts a pydantic model, a dataclass (with or without slots=True), or a plain dict.
+    Mirrors upstream's ``_make_primitive`` (the commlib ``make_primitive_value`` port):
+    Decimals and floats become ``float``, containers recurse and unknown objects become
+    ``str``. Unlike upstream, negative ints stay ints (upstream's ``str(val).isdigit()``
+    check stringifies them, which is a quirk, not a contract).
     """
+    if isinstance(val, dict):
+        return {k: make_primitive(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [make_primitive(v) for v in val]
+    if isinstance(val, (Decimal, float)):
+        return float(val)
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    return str(val)
+
+
+def to_data(message: Any) -> Any:
+    """Extract the plain-data form of a pydantic model, dataclass, object or dict."""
     if hasattr(message, "model_dump"):
         # Pydantic v2 model
         data: Any = message.model_dump()
@@ -28,7 +45,15 @@ def serialize(message: Any) -> bytes:
     else:
         # Assume it's already a dict or JSON-serializable primitive
         data = message
-    return json.dumps(data).encode("utf-8")
+    return data
+
+
+def serialize(message: Any) -> bytes:
+    """Encode a message to UTF-8 JSON bytes.
+
+    Accepts a pydantic model, a dataclass (with or without slots=True), or a plain dict.
+    """
+    return json.dumps(to_data(message)).encode("utf-8")
 
 
 def deserialize(payload: bytes, msg_type: type | None = None) -> Any:

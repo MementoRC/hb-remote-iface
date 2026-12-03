@@ -29,7 +29,11 @@ class MQTTLogHandler(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self._publisher: Publisher | None = None
+        # Loggers the handler is attached to right now (cleared by stop()).
         self._attached: set[str] = set()
+        # Configured logger names (attach()); survive stop() so a restart re-attaches
+        # them instead of silently losing the patch_loggers() configuration.
+        self._configured: set[str] = set()
 
     # ------------------------------------------------------------------
     # Component protocol
@@ -45,6 +49,8 @@ class MQTTLogHandler(logging.Handler):
         gateway._endpoints.append(self._publisher)  # noqa: SLF001
         if self._attach_root:
             logging.getLogger().addHandler(self)
+        # Restore the configured loggers (the root flag is the "" name).
+        self.attach(sorted(self._configured))
 
     #: Attach to the root logger on start() (hook: hb_compat attaches via ``attach()`` only).
     _attach_root: bool = True
@@ -72,7 +78,8 @@ class MQTTLogHandler(logging.Handler):
         """Idempotently attach this handler to the named loggers.
 
         Each logger gets ``removeHandler(self)`` then ``addHandler(self)``, so repeated
-        calls never duplicate the handler. Names are recorded and detached by stop().
+        calls never duplicate the handler. Names are detached by stop() and re-attached
+        by the next start().
         Allowed before start(): the handler is attached but emit() drops records until
         a publisher exists (start() with enable_log_handler).
         """
@@ -81,6 +88,7 @@ class MQTTLogHandler(logging.Handler):
             target.removeHandler(self)
             target.addHandler(self)
             self._attached.add(name)
+            self._configured.add(name)
 
     # ------------------------------------------------------------------
     # logging.Handler

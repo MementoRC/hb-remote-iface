@@ -23,13 +23,12 @@ from remote_iface.gateway.status import MQTTStatusUpdates as CoreStatusUpdates
 from remote_iface.hb_compat.external_dispatch import ExternalEventDispatcher
 from remote_iface.hb_compat.factory import create_gateway
 from remote_iface.hb_compat.logging_compat import get_logger
-from remote_iface.protocols.config import GatewayConfig
+from remote_iface.protocols.config import BrokerConfig, GatewayConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from remote_iface.gateway.gateway import MQTTGateway as CoreMQTTGateway
-    from remote_iface.protocols.config import BrokerConfig
 
 _logger = get_logger(__name__)
 
@@ -41,8 +40,74 @@ def normalize_namespace(namespace: str) -> str:
     return namespace
 
 
+#: ``mqtt_bridge`` field -> ``GatewayConfig`` field (upstream ``MQTTBridgeConfigMap`` names).
+#: Status updates have no upstream flag (always on), so they are not mapped.
+_BRIDGE_TO_GATEWAY_FLAGS: dict[str, str] = {
+    "mqtt_commands": "enable_commands",
+    "mqtt_notifier": "enable_notifier",
+    "mqtt_events": "enable_events",
+    "mqtt_external_events": "enable_external_events",
+    "mqtt_logger": "enable_log_handler",
+}
+
+
+def _bridge_value(bridge: Any, name: str, kind: type) -> Any:
+    """Read ``bridge.<name>`` (duck-typed); None unless it is a real *kind* value.
+
+    Rejecting wrongly-typed values (e.g. auto-created mock attributes) keeps the library
+    defaults for hosts that do not expose a complete ``mqtt_bridge``.
+    """
+    value = getattr(bridge, name, None)
+    if kind is int and isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
+        return value
+    return None
+
+
+def _mqtt_bridge(hb_app: Any) -> Any:
+    """The host's ``client_config_map.mqtt_bridge`` section, or None when absent."""
+    return getattr(getattr(hb_app, "client_config_map", None), "mqtt_bridge", None)
+
+
+def broker_config_from_host(hb_app: Any) -> BrokerConfig:
+    """Broker connection settings from ``hb_app.client_config_map.mqtt_bridge``.
+
+    Same fields as upstream (``mqtt_host``, ``mqtt_port``, ``mqtt_username``,
+    ``mqtt_password``, ``mqtt_ssl``); anything missing keeps the ``BrokerConfig`` default.
+    """
+    bridge = _mqtt_bridge(hb_app)
+    fields = {
+        "host": _bridge_value(bridge, "mqtt_host", str),
+        "port": _bridge_value(bridge, "mqtt_port", int),
+        "username": _bridge_value(bridge, "mqtt_username", str),
+        "password": _bridge_value(bridge, "mqtt_password", str),
+        "ssl": _bridge_value(bridge, "mqtt_ssl", bool),
+    }
+    return BrokerConfig(**{k: v for k, v in fields.items() if v is not None})
+
+
+def gateway_config_from_host(hb_app: Any) -> GatewayConfig:
+    """Namespace and component flags from ``hb_app.client_config_map.mqtt_bridge``.
+
+    ``mqtt_namespace`` plus the ``mqtt_commands`` / ``mqtt_notifier`` / ``mqtt_events`` /
+    ``mqtt_external_events`` / ``mqtt_logger`` toggles; anything missing keeps the
+    ``GatewayConfig`` default (all components enabled).
+    """
+    bridge = _mqtt_bridge(hb_app)
+    fields: dict[str, Any] = {"namespace": _bridge_value(bridge, "mqtt_namespace", str)}
+    for bridge_name, gateway_name in _BRIDGE_TO_GATEWAY_FLAGS.items():
+        fields[gateway_name] = _bridge_value(bridge, bridge_name, bool)
+    return GatewayConfig(**{k: v for k, v in fields.items() if v is not None})
+
+
 class MQTTGateway:
-    """Sync, in-tree-shaped facade over the core ``MQTTGateway``."""
+    """Sync, in-tree-shaped facade over the core ``MQTTGateway``.
+
+    ``MQTTGateway(hb_app)`` reads its broker settings, namespace and component toggles
+    from ``hb_app.client_config_map.mqtt_bridge`` like the in-tree class. An explicit
+    ``config`` / ``broker_config`` argument replaces the host-derived value for that part.
+    """
 
     _instance: ClassVar[MQTTGateway | None] = None
     _QOS_COMMAND: ClassVar[int] = 1
@@ -56,11 +121,12 @@ class MQTTGateway:
         broker_config: BrokerConfig | None = None,
     ) -> None:
         self._hb_app = hb_app
-        resolved = config or GatewayConfig()
+        resolved = config or gateway_config_from_host(hb_app)
         namespace = normalize_namespace(resolved.namespace)
         if namespace != resolved.namespace:
             resolved = resolved.model_copy(update={"namespace": namespace})
-        self._gateway: CoreMQTTGateway = create_gateway(hb_app, resolved, broker_config)
+        resolved_broker = broker_config or broker_config_from_host(hb_app)
+        self._gateway: CoreMQTTGateway = create_gateway(hb_app, resolved, resolved_broker)
         self._use_compat_components()
         self._start_task: asyncio.Future[None] | None = None
         self._stop_task: asyncio.Future[None] | None = None

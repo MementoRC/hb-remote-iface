@@ -157,10 +157,19 @@ class MQTTGateway:
             return
 
         # Cancel the health monitoring task.
-        if self._health_task is not None and not self._health_task.done():
-            self._health_task.cancel()
+        # A health-triggered restart() runs stop() from inside the health task itself:
+        # cancelling/awaiting ourselves would be swallowed by the suppress below and
+        # leave this monitor alive next to the one start() creates. Skip it; the loop
+        # exits after restart() returns (see _health_loop).
+        health_task = self._health_task
+        if (
+            health_task is not None
+            and not health_task.done()
+            and health_task is not asyncio.current_task()
+        ):
+            health_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._health_task
+                await health_task
         self._health_task = None
 
         # Stop components in reverse order.
@@ -231,6 +240,8 @@ class MQTTGateway:
                         _logger.error("MQTTGateway: health failure threshold reached — restarting")
                         self._consecutive_failures = 0
                         await self.restart()
+                        # restart() started a fresh monitor: this one hands off and exits.
+                        return
         except asyncio.CancelledError:
             pass
 
