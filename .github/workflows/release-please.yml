@@ -75,7 +75,8 @@ jobs:
             echo "$tag release already exists; nothing to tag"
           else
             if tag_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null) && [ "$tag_sha" != "$SHA" ]; then
-              echo "::warning::$tag already points at $tag_sha, not $SHA; creating the release on the existing tag"
+              echo "::error::$tag already points at $tag_sha, not $SHA; refusing to publish the release on another commit"
+              exit 1
             fi
             gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
               | awk -v v="$version" '
