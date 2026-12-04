@@ -75,7 +75,12 @@ class HummingbotAppAdapter:
 
     @property
     def strategy(self) -> object | None:
-        return self._app.strategy  # type: ignore[no-any-return]
+        # Upstream keeps the strategy on trading_core (an explicit None wins);
+        # fall back to the app for older apps or a core without the attribute.
+        tc = getattr(self._app, "trading_core", None)
+        if tc is not None and hasattr(tc, "strategy"):
+            return tc.strategy  # type: ignore[no-any-return]
+        return getattr(self._app, "strategy", None)
 
     @property
     def client_config_map(self) -> object:
