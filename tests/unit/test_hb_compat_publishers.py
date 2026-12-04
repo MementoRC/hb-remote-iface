@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -69,6 +70,13 @@ async def test_default_use_bot_prefix_is_false() -> None:
     ETopicPublisher("performance").send({"a": 1})
     assert _published_topics(gw.gateway._node_context) == ["performance"]
     await gw.gateway.stop()
+
+
+def test_use_bot_prefix_signature_default_is_false() -> None:
+    # Parity: upstream hummingbot/remote_iface/mqtt.py
+    # ETopicPublisher(topic, use_bot_prefix: Optional[bool] = False)
+    params = inspect.signature(ETopicPublisher.__init__).parameters
+    assert params["use_bot_prefix"].default is False
 
 
 async def test_explicit_compat_gateway() -> None:
