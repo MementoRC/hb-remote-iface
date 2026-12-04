@@ -28,7 +28,12 @@ def test_release_please_action_runs_on_development_only_and_never_tags() -> None
 
 def test_tag_step_runs_on_main_only_and_targets_the_promoted_sha() -> None:
     step = _steps()["Tag the promoted release"]
-    assert step["if"] == "github.ref == 'refs/heads/main'"
+    guard = step["if"]
+    # push events only, main only, never on a branch deletion
+    assert "github.event_name == 'push'" in guard
+    assert "github.ref == 'refs/heads/main'" in guard
+    assert "!github.event.deleted" in guard
+    assert "refs/heads/development" not in guard
     assert step["env"]["SHA"] == "${{ github.sha }}"
     script = step["run"]
     assert '--target "$SHA"' in script
