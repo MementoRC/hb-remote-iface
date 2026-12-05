@@ -1,7 +1,10 @@
 """Guard the release workflow's promotion-only tagging (Codex #68 finding 1).
 
-Release-please runs on development for PR upkeep only; the tag is created on the main
-commit that was promoted (github.sha), never on a development merge commit.
+Release-please runs on development for PR upkeep only. The tag targets the development-side
+second parent of the promotion merge (github.sha^2, parents[1]), after a parent-count check
+and a tree-equality check against the promoted SHA; otherwise the step fails closed. The
+version (manifest) and CHANGELOG are still read at github.sha ($SHA), which is equivalent
+because the trees are equal.
 """
 
 from pathlib import Path
