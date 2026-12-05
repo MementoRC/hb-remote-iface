@@ -40,11 +40,12 @@ def test_tag_step_runs_on_main_only_and_targets_the_development_parent() -> None
     assert step["env"]["SHA"] == "${{ github.sha }}"
     script = step["run"]
     # version and notes still come from the promoted commit
-    assert ".release-please-manifest.json?ref=$SHA" in script
+    assert 'version=$(manifest_version "$SHA")' in script
+    assert ".release-please-manifest.json?ref=$1" in script
     assert "CHANGELOG.md?ref=$SHA" in script
     # the tag goes on the development parent (second parent of the promotion merge)
     assert """TARGET=$(jq -r '.parents[1].sha' <<<"$commit_json")""" in script
-    assert 'gh release create "$tag" --target "$TARGET"' in script
+    assert '-f target_commitish="$TARGET"' in script
     assert '--target "$SHA"' not in script
 
 
@@ -62,4 +63,4 @@ def test_tag_step_fails_closed_unless_the_development_parent_matches_the_promoti
         branch = script.split(condition, 1)[1].split("\nfi\n", 1)[0]
         assert "exit 1" in branch
     tree_check = script.index('[ "$promoted_tree" != "$target_tree" ]')
-    assert tree_check < script.index("gh release create")
+    assert tree_check < script.index('gh api -X POST "repos/$GH_REPO/releases"')
