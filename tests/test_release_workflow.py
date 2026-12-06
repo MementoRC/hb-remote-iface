@@ -22,6 +22,17 @@ def _steps() -> dict[str, dict]:
     return {step["name"]: step for step in workflow["jobs"]["release-please"]["steps"]}
 
 
+def _release_post_command(script: str) -> str:
+    """The `gh api -X POST .../releases` command with its backslash-continued lines."""
+    lines = script.splitlines()
+    marker = 'gh api -X POST "repos/$GH_REPO/releases"'
+    start = next(i for i, line in enumerate(lines) if marker in line)
+    end = start
+    while lines[end].rstrip().endswith("\\"):
+        end += 1
+    return "\n".join(lines[start : end + 1])
+
+
 def test_release_please_action_runs_on_development_only_and_never_tags() -> None:
     step = _steps()["Release Please"]
     assert step["if"] == "github.ref == 'refs/heads/development'"
@@ -31,20 +42,20 @@ def test_release_please_action_runs_on_development_only_and_never_tags() -> None
 
 def test_tag_step_runs_on_main_only_and_targets_the_development_parent() -> None:
     step = _steps()["Tag the promoted release"]
-    guard = step["if"]
-    # push events only, main only, never on a branch deletion
-    assert "github.event_name == 'push'" in guard
-    assert "github.ref == 'refs/heads/main'" in guard
-    assert "!github.event.deleted" in guard
-    assert "refs/heads/development" not in guard
+    # push events only, main only, never on a branch deletion: exact expression, so a flipped
+    # operator (&& to ||) or a reordered/extra clause fails
+    assert step["if"] == (
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted"
+    )
     assert step["env"]["SHA"] == "${{ github.sha }}"
     script = step["run"]
     # version and notes still come from the promoted commit
-    assert ".release-please-manifest.json?ref=$SHA" in script
+    assert 'version=$(manifest_version "$SHA")' in script
+    assert ".release-please-manifest.json?ref=$1" in script
     assert "CHANGELOG.md?ref=$SHA" in script
     # the tag goes on the development parent (second parent of the promotion merge)
     assert """TARGET=$(jq -r '.parents[1].sha' <<<"$commit_json")""" in script
-    assert 'gh release create "$tag" --target "$TARGET"' in script
+    assert '-f target_commitish="$TARGET"' in _release_post_command(script)
     assert '--target "$SHA"' not in script
 
 
@@ -62,4 +73,4 @@ def test_tag_step_fails_closed_unless_the_development_parent_matches_the_promoti
         branch = script.split(condition, 1)[1].split("\nfi\n", 1)[0]
         assert "exit 1" in branch
     tree_check = script.index('[ "$promoted_tree" != "$target_tree" ]')
-    assert tree_check < script.index("gh release create")
+    assert tree_check < script.index('gh api -X POST "repos/$GH_REPO/releases"')
